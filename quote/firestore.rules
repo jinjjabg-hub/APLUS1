@@ -1,0 +1,168 @@
+rules_version = '2';
+
+// 원칙
+// - 사장님: 자기 shop(shops/{내 uid}) 과 그 shop 의 requests·quotes 만 읽기/쓰기
+// - 고객(로그인 없음): requests 생성, 견적서 단건 읽기(get), 예약 요청(상태 1칸만 변경)
+// - 견적서 ID(20자 랜덤)는 추측이 불가능하므로 "링크를 받은 사람만 읽기"가 된다. 목록 조회(list)는 막는다.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isOwner(shopId) { return signedIn() && request.auth.uid == shopId; }
+    function shopPath(shopId) { return /databases/$(database)/documents/shops/$(shopId); }
+    function str(v, max) { return v is string && v.size() <= max; }
+
+    // 요금 (설계도 12장): 무료 견적을 다 썼고 요금제도 없으면 서버가 shops/{id}/billing/state.canSend 를 false 로 둔다.
+    // 그 문서는 서버(관리자)만 쓴다 — 아래에 match 가 없으므로 화면에서는 읽기·쓰기 모두 안 된다. 카드 키(billing/secret)·결제 기록도 같다.
+    function billingOk(shopId) {
+      let p = /databases/$(database)/documents/shops/$(shopId)/billing/state;
+      return !exists(p) || get(p).data.get('canSend', true) != false;
+    }
+
+    // 고객이 견적서에서 "예약 요청"을 누를 때: sent → booking_requested 만 허용
+    function isCustomerBooking() {
+      return resource.data.status == 'sent'
+        && request.resource.data.status == 'booking_requested'
+        && request.resource.data.bookingRequestedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'bookingRequestedAt']);
+    }
+
+    // 업종 템플릿: 누구나 읽기, 쓰기는 Firebase 콘솔(관리자)에서만
+    match /templates/{templateId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // 업체 공개 정보 (shopId = 사장님 uid)
+    match /shops/{shopId} {
+      function validShop() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['ownerUid', 'templateId', 'name', 'ownerName', 'phone', 'bizNo', 'logoUrl', 'manduId', 'intro', 'serviceArea', 'createdAt', 'updatedAt'])
+          && d.ownerUid == shopId
+          && str(d.templateId, 60)
+          && (!('name' in d) || str(d.name, 60))
+          && (!('phone' in d) || str(d.phone, 30))
+          && (!('logoUrl' in d) || str(d.logoUrl, 1000))
+          && (!('intro' in d) || str(d.intro, 60))
+          && (!('serviceArea' in d) || str(d.serviceArea, 60))
+          && (!('manduId' in d) || (d.manduId is string && d.manduId.matches('^([a-z0-9_]{3,20})?$')));
+      }
+      allow get: if true;            // 고객 화면에 상호·연락처 표시
+      allow list: if false;
+      allow create, update: if isOwner(shopId) && validShop();
+      allow delete: if false;
+
+      // 단가표 등 비공개 설정 (경쟁업체가 링크로 단가를 볼 수 없게 분리)
+      match /private/{docId} {
+        allow read, write: if isOwner(shopId);
+      }
+
+      // 일정 (설계도 10-1장 ②단계). 고객 이름·연락처가 들어 있어 사장님만. 직원 열람은 ③·④단계에서 따로 연다.
+      match /jobs/{jobId} {
+        function validJob() {
+          let d = request.resource.data;
+          return d.keys().hasOnly(['date', 'start', 'hours', 'crew', 'staffIds', 'title', 'place', 'customer', 'phone', 'memo',
+                                   'source', 'status', 'requestId', 'createdAt', 'updatedAt'])
+            && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+            && d.start is string && d.start.matches('^[0-2][0-9]:[0-5][0-9]$')
+            && d.hours is number && d.hours > 0 && d.hours <= 24
+            && d.crew is int && d.crew >= 1 && d.crew <= 30
+            && d.staffIds is list && d.staffIds.size() <= 30
+            && str(d.title, 60)
+            && (!('place' in d) || str(d.place, 120))
+            && (!('customer' in d) || str(d.customer, 30))
+            && (!('phone' in d) || str(d.phone, 30))
+            && (!('memo' in d) || str(d.memo, 300))
+            && d.source in ['quote', 'phone', 'soomgo', 'referral', 'other']
+            && d.status in ['scheduled', 'done', 'canceled'];
+        }
+        allow read, delete: if isOwner(shopId);
+        allow create, update: if isOwner(shopId) && validJob();
+      }
+
+      // 직원 (설계도 10-1장). 사장님이 만들고 고친다.
+      // 연결된 직원은 자기 문서만 읽고, 개인 휴무일(offDates)·프리랜서 가능일(availDates)만 고친다.
+      // 연결: 초대 링크의 무작위 값(inviteToken)을 inviteProof 로 보내 맞을 때만 자기 uid 를 넣을 수 있다.
+      match /staff/{staffId} {
+        function dateList(v) { return v is list && v.size() <= 400; }
+        function tokenList(v) { return v is list && v.size() <= 5; } // 알림 받을 기기 (③단계)
+        function validStaff() {
+          let d = request.resource.data;
+          return d.keys().hasOnly(['name', 'phone', 'type', 'weeklyOff', 'offDates', 'availDates', 'active', 'memo',
+                                   'inviteToken', 'inviteProof', 'uid', 'linkedAt', 'pushTokens', 'createdAt', 'updatedAt'])
+            && str(d.name, 30) && d.name.size() > 0
+            && (!('phone' in d) || str(d.phone, 30))
+            && d.type in ['employee', 'freelancer']
+            && (!('weeklyOff' in d) || (d.weeklyOff is list && d.weeklyOff.size() <= 7))
+            && (!('offDates' in d) || dateList(d.offDates))
+            && (!('availDates' in d) || dateList(d.availDates))
+            && (!('active' in d) || d.active is bool)
+            && (!('memo' in d) || str(d.memo, 200))
+            && (!('pushTokens' in d) || tokenList(d.pushTokens))
+            && str(d.inviteToken, 64) && d.inviteToken.size() >= 16;
+        }
+        function isSelf() { return signedIn() && resource.data.get('uid', null) == request.auth.uid; }
+        function selfEdit() {
+          let d = request.resource.data;
+          return d.diff(resource.data).affectedKeys().hasOnly(['offDates', 'availDates', 'pushTokens', 'updatedAt'])
+            && (!('pushTokens' in d) || tokenList(d.pushTokens))
+            && (!('offDates' in d) || dateList(d.offDates))
+            && (!('availDates' in d) || dateList(d.availDates));
+        }
+        function linking() {
+          return signedIn()
+            && resource.data.get('uid', null) == null
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.inviteProof == resource.data.inviteToken
+            && request.resource.data.linkedAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'inviteProof', 'linkedAt']);
+        }
+        allow read: if isOwner(shopId) || isSelf();
+        allow create: if isOwner(shopId) && validStaff();
+        allow update: if (isOwner(shopId) && validStaff()) || (isSelf() && selfEdit()) || linking();
+        allow delete: if isOwner(shopId);
+      }
+    }
+
+    // 고객 견적 요청
+    match /requests/{requestId} {
+      function validNewRequest() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['shopId', 'templateId', 'status', 'test', 'source', 'customer', 'answers', 'checklist', 'photos', 'quoteId', 'createdAt'])
+          && d.keys().hasAll(['shopId', 'templateId', 'status', 'customer', 'answers', 'createdAt'])
+          && d.shopId is string
+          && exists(shopPath(d.shopId))
+          && d.templateId == get(shopPath(d.shopId)).data.templateId
+          && d.status == 'new'
+          && (!('test' in d) || d.test is bool)
+          && (!('source' in d) || d.source == 'phone')   // 전화 문의를 사장님이 대신 입력한 요청 (표시용)
+          && (!('quoteId' in d) || d.quoteId == null)
+          && d.createdAt == request.time
+          && d.customer.keys().hasOnly(['name', 'phone', 'region'])
+          && str(d.customer.name, 30) && d.customer.name.size() > 0
+          && str(d.customer.phone, 20) && d.customer.phone.size() > 0
+          && str(d.customer.region, 40)
+          && d.answers is map && d.answers.keys().size() <= 40
+          && (!('checklist' in d) || (d.checklist is map && d.checklist.keys().size() <= 40))
+          && (!('photos' in d) || (d.photos is list && d.photos.size() <= 10));
+      }
+      allow create: if validNewRequest();
+      allow read, delete: if isOwner(resource.data.shopId);
+      allow update: if (isOwner(resource.data.shopId) && request.resource.data.shopId == resource.data.shopId)
+        || isCustomerBooking();
+    }
+
+    // 견적서
+    match /quotes/{quoteId} {
+      allow get: if true;
+      allow list: if signedIn() && resource.data.shopId == request.auth.uid;
+      // 새 견적서: 무료 한도·요금제 확인 (테스트 견적은 고객에게 "테스트"로 표시되므로 제외). 이미 보낸 견적 수정(update)은 막지 않는다.
+      allow create: if isOwner(request.resource.data.shopId)
+        && get(/databases/$(database)/documents/requests/$(request.resource.data.requestId)).data.shopId == request.auth.uid
+        && (request.resource.data.get('test', false) == true || billingOk(request.resource.data.shopId));
+      allow update: if (isOwner(resource.data.shopId) && request.resource.data.shopId == resource.data.shopId)
+        || isCustomerBooking();
+      allow delete: if isOwner(resource.data.shopId);
+    }
+  }
+}
